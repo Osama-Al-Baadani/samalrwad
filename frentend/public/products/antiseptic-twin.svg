@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500" width="500" height="500">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ecfdf5"/>
+      <stop offset="100%" stop-color="#fef9c3"/>
+    </linearGradient>
+    <filter id="sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#0f172a" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+  <rect width="500" height="500" rx="36" fill="url(#bg)"/>
+  <circle cx="415" cy="85" r="95" fill="#ffffff" opacity="0.45"/>
+  <circle cx="80" cy="425" r="110" fill="#ffffff" opacity="0.4"/>
+  <g filter="url(#sh)">
+    
+        <rect x="130" y="155" width="240" height="255" rx="24" fill="#065f46"/>
+        <path d="M130 195 L370 195" stroke="#15803d" stroke-width="10"/>
+        <rect x="160" y="230" width="180" height="145" rx="18" fill="#ffffff"/>
+      
+    <text x="250" y="282" font-family="system-ui, Arial, sans-serif" font-size="15" font-weight="900" fill="#15803d" text-anchor="middle" letter-spacing="2">SMR QUALITY</text>
+    <text x="250" y="316" font-family="system-ui, Arial, sans-serif" font-size="23" font-weight="900" fill="#0f172a" text-anchor="middle">ANTISEPTIC</text>
+    <text x="250" y="342" font-family="system-ui, Arial, sans-serif" font-size="12" font-weight="700" fill="#475569" text-anchor="middle" letter-spacing="1">99.9% GERM KILL</text>
+  </g>
+  <rect x="30" y="30" width="110" height="40" rx="20" fill="#15803d"/>
+  <text x="85" y="56" font-family="system-ui, Arial, sans-serif" font-size="16" font-weight="900" fill="#ffffff" text-anchor="middle">2×1L</text>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500" width="500" height="500">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#e2e8f0"/>
+    </linearGradient>
+    <filter id="sh" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#0f172a" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+  <rect width="500" height="500" rx="36" fill="url(#bg)"/>
+  <circle cx="415" cy="85" r="95" fill="#ffffff" opacity="0.45"/>
+  <circle cx="80" cy="425" r="110" fill="#ffffff" opacity="0.4"/>
+  <g filter="url(#sh)">
+    
+        <rect x="210" y="105" width="70" height="32" rx="8" fill="#2563eb"/>
+        <path d="M165 155 C165 135 190 130 245 130 C305 130 345 145 345 185 L345 395 C345 418 328 430 305 430 L185 430 C165 430 155 415 155 395 L155 185 Z" fill="#0f172a" opacity="0.93"/>
+        <path d="M295 165 L322 165 C330 165 332 225 322 225 L295 225 Z" fill="#ffffff" opacity="0.85"/>
+        <rect x="178" y="240" width="142" height="145" rx="18" fill="#ffffff"/>
+      
+    <text x="250" y="282" font-family="system-ui, Arial, sans-serif" font-size="15" font-weight="900" fill="#2563eb" text-anchor="middle" letter-spacing="2">SMR QUALITY</text>
+    <text x="250" y="316" font-family="system-ui, Arial, sans-serif" font-size="23" font-weight="900" fill="#0f172a" text-anchor="middle">ABAYA CARE</text>
+    <text x="250" y="342" font-family="system-ui, Arial, sans-serif" font-size="12" font-weight="700" fill="#475569" text-anchor="middle" letter-spacing="1">BLACK LIQUID</text>
+  </g>
+  <rect x="30" y="30" width="110" height="40" rx="20" fill="#2563eb"/>
+  <text x="85" y="56" font-family="system-ui, Arial, sans-serif" font-size="16" font-weight="900" fill="#ffffff" text-anchor="middle">3L</text>
+</svg>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 420" width="1400" height="420">
+  <defs>
+    <linearGradient id="g2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#064e3b"/>
+      <stop offset="55%" stop-color="#0f766e"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+  </defs>
+  <rect width="1400" height="420" rx="28" fill="url(#g2)"/>
+  <circle cx="250" cy="310" r="220" fill="#38bdf8" opacity="0.18"/>
+  <text x="1280" y="145" font-family="Tahoma, Arial, sans-serif" font-size="24" font-weight="800" fill="#a7f3d0" text-anchor="end">تجهيز المنازل والمطاعم والكافيهات</text>
+  <text x="1280" y="218" font-family="Tahoma, Arial, sans-serif" font-size="50" font-weight="900" fill="#ffffff" text-anchor="end">بوكسات التوفير الشهرية والشدّات الاقتصادية</text>
+  <text x="1280" y="275" font-family="Tahoma, Arial, sans-serif" font-size="26" font-weight="600" fill="#e0f2fe" text-anchor="end">وفّر حتى 30% مع شحن مجاني للطلبات فوق 150 ريال</text>
+  <rect x="1030" y="310" width="250" height="58" rx="29" fill="#ffffff"/>
+  <text x="1155" y="347" font-family="Tahoma, Arial, sans-serif" font-size="22" font-weight="900" fill="#0f172a" text-anchor="middle">تصفح البلاستيكيات</text>
+</svg>
