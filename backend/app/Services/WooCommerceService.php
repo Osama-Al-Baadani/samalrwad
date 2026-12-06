@@ -10,11 +10,6 @@ use App\Models\Order;
 use App\Models\Product;
 use App\Models\Tag;
 
-/**
- * Local catalog/store service replacing external WooCommerce HTTP calls.
- * Retains the exact class & method signatures so existing callers (webhooks,
- * admin widgets, legacy endpoints) work 100% natively against Laravel's DB.
- */
 class WooCommerceService
 {
     public function getCustomerContact(int $customerId): array
@@ -128,12 +123,7 @@ class WooCommerceService
             ->toArray();
     }
 
-    /**
-     * Returns verified server-side prices keyed by product ID.
-     *
-     * @param  int[]  $ids
-     * @return array<int, float>
-     */
+    /** @return array<int, float> */
     public function getProductsPricing(array $ids): array
     {
         if (empty($ids)) {
@@ -144,6 +134,7 @@ class WooCommerceService
             ->whereIn('id', $ids)
             ->where('status', 'publish')
             ->where('stock_status', '!=', 'outofstock')
+            ->where('price', '>', 0)
             ->get()
             ->mapWithKeys(fn (Product $p) => [(int) $p->id => (float) $p->price])
             ->toArray();
@@ -162,36 +153,26 @@ class WooCommerceService
 
     public function getRealWalletBalance(int $customerId): float
     {
-        $customer = Customer::find($customerId);
-        return $customer ? (float) $customer->wallet_balance : 0.0;
+        return app(WalletService::class)->getBalance($customerId);
     }
 
-    public function creditWalletServerSide(int $customerId, float $amount, string $note = ''): bool
-    {
-        if ($amount <= 0) {
-            return false;
-        }
-
-        $customer = Customer::find($customerId);
-        if (!$customer) {
-            return false;
-        }
-
-        $customer->increment('wallet_balance', $amount);
-        return true;
+    public function creditWalletServerSide(
+        int $customerId,
+        float $amount,
+        string $note = 'شحن المحفظة',
+        ?int $topupId = null,
+        ?int $orderId = null
+    ): bool {
+        return app(WalletService::class)->credit($customerId, $amount, $note, $topupId, $orderId);
     }
 
-    public function debitWalletServerSide(int $customerId, float $amount): bool
-    {
-        if ($amount <= 0) {
-            return true;
-        }
-
-        $affected = Customer::where('id', $customerId)
-            ->where('wallet_balance', '>=', $amount)
-            ->decrement('wallet_balance', $amount);
-
-        return $affected > 0;
+    public function debitWalletServerSide(
+        int $customerId,
+        float $amount,
+        string $note = 'خصم لطلب شراء',
+        ?int $orderId = null
+    ): bool {
+        return app(WalletService::class)->debit($customerId, $amount, $note, $orderId);
     }
 
     public function validateCoupon(string $code, float $subtotal = 0.0, array $productIds = []): ?array
@@ -203,12 +184,12 @@ class WooCommerceService
 
         $data = $eval['data'];
         return [
-            'code'          => $data['code'],
-            'description'   => $data['description'],
-            'discount_type' => $data['type'] === 'percent' ? 'percent' : 'fixed_cart',
-            'type'          => $data['type'],
-            'amount'        => (string) $data['amount'],
-            'free_shipping' => $data['free_shipping'],
+            'code'            => $data['code'],
+            'description'     => $data['description'],
+            'discount_type'   => $data['type'] === 'percent' ? 'percent' : 'fixed_cart',
+            'type'            => $data['type'],
+            'amount'          => (string) $data['amount'],
+            'free_shipping'   => $data['free_shipping'],
             'discount_amount' => $data['discount_amount'],
         ];
     }

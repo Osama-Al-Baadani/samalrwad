@@ -40,20 +40,24 @@ class Coupon extends Model
         });
     }
 
-    /**
-     * Validates coupon usability against cart subtotal & optional product IDs.
-     *
-     * @param  int[]  $cartProductIds
-     * @return array{valid: bool, message?: string, data?: array<string, mixed>}
-     */
-    public static function evaluate(string $rawCode, float $subtotal = 0.0, array $cartProductIds = []): array
-    {
+    public static function evaluate(
+        string $rawCode,
+        float $subtotal = 0.0,
+        array $cartProductIds = [],
+        array $itemSubtotals = [],
+        bool $lockRow = false
+    ): array {
         $code = strtoupper(trim($rawCode));
         if ($code === '') {
             return ['valid' => false, 'message' => 'يرجى إدخال كود الخصم'];
         }
 
-        $coupon = static::whereRaw('UPPER(code) = ?', [$code])->first();
+        $query = static::whereRaw('UPPER(code) = ?', [$code]);
+        if ($lockRow) {
+            $query->lockForUpdate();
+        }
+        $coupon = $query->first();
+
         if (!$coupon || !$coupon->is_active) {
             return ['valid' => false, 'message' => 'كود الخصم غير صحيح أو غير مفعّل'];
         }
@@ -67,7 +71,7 @@ class Coupon extends Model
         }
 
         $min = (float) $coupon->minimum_amount;
-        if ($min > 0 && $subtotal > 0 && $subtotal < $min) {
+        if ($min > 0 && $subtotal < $min) {
             return [
                 'valid'   => false,
                 'message' => 'الحد الأدنى لتفعيل هذا الكود هو ' . number_format($min, 2) . ' ر.س',
@@ -75,7 +79,7 @@ class Coupon extends Model
         }
 
         $max = (float) $coupon->maximum_amount;
-        if ($max > 0 && $subtotal > 0 && $subtotal > $max) {
+        if ($max > 0 && $subtotal > $max) {
             return [
                 'valid'   => false,
                 'message' => 'قيمة السلة تتجاوز الحد الأقصى المسموح لهذا الكود (' . number_format($max, 2) . ' ر.س)',
@@ -83,18 +87,29 @@ class Coupon extends Model
         }
 
         $allowedProducts = array_values(array_filter(array_map('intval', $coupon->product_ids ?? [])));
+        $discountBase    = $subtotal;
+
         if (!empty($allowedProducts) && !empty($cartProductIds)) {
             $normalizedCart = array_map('intval', $cartProductIds);
-            if (empty(array_intersect($allowedProducts, $normalizedCart))) {
+            $matchedIds     = array_values(array_intersect($allowedProducts, $normalizedCart));
+            if (empty($matchedIds)) {
                 return ['valid' => false, 'message' => 'هذا الكود مخصص لمنتجات محددة غير موجودة في سلتك'];
+            }
+            if (!empty($itemSubtotals)) {
+                $eligibleSubtotal = 0.0;
+                foreach ($matchedIds as $pid) {
+                    $eligibleSubtotal += (float) ($itemSubtotals[$pid] ?? 0.0);
+                }
+                $discountBase = $eligibleSubtotal;
             }
         }
 
-        $type = $coupon->type === 'percent' ? 'percent' : 'fixed';
+        $type   = $coupon->type === 'percent' ? 'percent' : 'fixed';
         $amount = (float) $coupon->amount;
+
         $discountAmount = $type === 'percent'
-            ? round($subtotal * ($amount / 100), 2)
-            : min($amount, max(0.0, $subtotal));
+            ? round($discountBase * ($amount / 100), 2)
+            : min($amount, max(0.0, $discountBase));
 
         return [
             'valid'  => true,

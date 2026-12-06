@@ -6,48 +6,51 @@ use App\Http\Controllers\Api\Concerns\AuthorizesCustomer;
 use App\Http\Controllers\Controller;
 use App\Models\AppSetting;
 use App\Models\Coupon;
+use App\Models\Customer;
 use App\Models\Order;
 use App\Models\Payment;
 use App\Models\Product;
-use App\Services\WooCommerceService;
+use App\Models\ProductVariation;
+use App\Models\WelcomeOfferClaim;
+use App\Services\CheckoutPricingService;
+use App\Services\OrderLifecycleService;
+use App\Services\WalletService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 
 class OrderController extends Controller
 {
     use AuthorizesCustomer;
 
-    /**
-     * POST /api/paymob-orders/create
-     * Native order creation supporting both Card (PayMob Unified Checkout) & COD.
-     */
     public function create(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'customer_name'    => 'required|string|max:255',
-            'customer_phone'   => 'required|string|max:30',
-            'customer_email'   => 'nullable|email|max:255',
-            'address'          => 'required|string|max:500',
-            'city'             => 'required|string|max:100',
-            'delivery_fee'     => 'required|numeric|min:0|max:200',
-            'wallet_amount'    => 'nullable|numeric|min:0',
-            'coupon_code'      => 'nullable|string|max:50',
-            'payment_method'   => 'nullable|string|in:card,cod',
-            'source'           => 'nullable|string|max:30',
-            'return_url_base'  => 'nullable|url|max:500',
-            'notes'            => 'nullable|string|max:1000',
-            'delivery_type'    => 'nullable|string|max:100',
-            'lat'              => 'nullable|numeric',
-            'lng'              => 'nullable|numeric',
-            'woo_customer_id'  => 'nullable|integer',
-            'idempotency_key'  => 'nullable|string|max:64',
-            'meta_data'        => 'nullable|array',
-            'items'            => 'required|array|min:1',
-            'items.*.id'       => 'required|integer',
-            'items.*.quantity' => 'required|integer|min:1|max:50',
+            'customer_name'        => 'required|string|max:255',
+            'customer_phone'       => 'required|string|max:30',
+            'customer_email'       => 'nullable|email|max:255',
+            'address'              => 'required|string|max:500',
+            'city'                 => 'required|string|max:100',
+            'delivery_fee'         => 'nullable|numeric|min:0|max:200',
+            'wallet_amount'        => 'nullable|numeric|min:0',
+            'coupon_code'          => 'nullable|string|max:50',
+            'payment_method'       => 'nullable|string|in:card,cod',
+            'source'               => 'nullable|string|max:30',
+            'return_url_base'      => 'nullable|url|max:500',
+            'notes'                => 'nullable|string|max:1000',
+            'delivery_type'        => 'nullable|string|max:100',
+            'lat'                  => 'nullable|numeric|between:-90,90',
+            'lng'                  => 'nullable|numeric|between:-180,180',
+            'woo_customer_id'      => 'nullable|integer',
+            'idempotency_key'      => 'nullable|string|max:64',
+            'meta_data'            => 'nullable|array',
+            'items'                => 'required|array|min:1|max:100',
+            'items.*.id'           => 'required|integer|min:1',
+            'items.*.variation_id' => 'nullable|integer|min:1',
+            'items.*.quantity'     => 'required|integer|min:1|max:50',
         ]);
 
         if ($validator->fails()) {
@@ -65,180 +68,207 @@ class OrderController extends Controller
             }
         }
 
-        $settings = AppSetting::current();
+        $settings      = AppSetting::current();
         $paymentMethod = $request->input('payment_method', 'card') === 'cod' ? 'cod' : 'card';
 
         if ($paymentMethod === 'cod' && !$settings->cod_enabled) {
             return response()->json(['message' => 'الدفع عند الاستلام غير متاح حالياً'], 422);
         }
 
-        $productIds = collect($request->items)->pluck('id')->map(fn ($id) => (int) $id)->unique()->values()->all();
-        $products = Product::whereIn('id', $productIds)
-            ->where('status', 'publish')
-            ->get()
-            ->keyBy('id');
-
-        $subtotal = 0.0;
-        $enrichedItems = [];
-        foreach ($request->items as $reqItem) {
-            $pid = (int) $reqItem['id'];
-            $qty = (int) $reqItem['quantity'];
-            /** @var Product|null $product */
-            $product = $products->get($pid);
-
-            if (!$product || $product->stock_status === 'outofstock') {
-                return response()->json(['message' => 'أحد المنتجات في سلتك لم يعد متوفراً حالياً'], 422);
-            }
-
-            if ($product->manage_stock && $product->stock_quantity !== null && $product->stock_quantity < $qty) {
-                return response()->json([
-                    'message' => "الكمية المطلوبة من «{$product->name}» تتجاوز المتوفر ({$product->stock_quantity})",
-                ], 422);
-            }
-
-            $unitPrice = (float) $product->price;
-            $subtotal += $unitPrice * $qty;
-
-            $enrichedItems[] = [
-                'id'         => $product->id,
-                'name'       => $product->name,
-                'sku'        => $product->sku,
-                'image'      => $product->primary_image_url,
-                'quantity'   => $qty,
-                'price'      => $unitPrice,
-                'bundle_qty' => $product->bundle_qty,
-            ];
-        }
-
-        if ($settings->min_order_value > 0 && $subtotal < (float) $settings->min_order_value) {
-            return response()->json([
-                'message' => 'الحد الأدنى للطلب هو ' . number_format((float) $settings->min_order_value, 2) . ' ر.س',
-            ], 422);
-        }
-
-        $deliveryFee = (float) $request->delivery_fee;
-        $discount = 0.0;
-        $appliedCouponModel = null;
-
-        if ($request->filled('coupon_code')) {
-            $couponEval = Coupon::evaluate((string) $request->coupon_code, $subtotal, $productIds);
-            if ($couponEval['valid']) {
-                $discount = (float) $couponEval['data']['discount_amount'];
-                if (!empty($couponEval['data']['free_shipping'])) {
-                    $deliveryFee = 0.0;
-                }
-                $appliedCouponModel = $couponEval['coupon'] ?? null;
-            }
-        }
-
-        $codFee = ($paymentMethod === 'cod' && $settings->cod_fee_enabled)
-            ? (float) $settings->cod_fee_amount
-            : 0.0;
-
-        $storeService = app(WooCommerceService::class);
+        $normalizedPhone    = Customer::normalizePhone((string) $request->customer_phone);
         $verifiedCustomerId = $this->verifiedCustomerId($request, $request->input('woo_customer_id'));
-        $walletAmount = 0.0;
-        if ($request->filled('wallet_amount') && $verifiedCustomerId) {
-            $requested = (float) $request->wallet_amount;
-            $realBalance = $storeService->getRealWalletBalance($verifiedCustomerId);
-            $walletAmount = max(0.0, min($requested, $realBalance, $subtotal + $deliveryFee + $codFee - $discount));
-        }
 
-        $total = max(0.0, round($subtotal + $deliveryFee + $codFee - $discount - $walletAmount, 2));
-        $taxAmount = round($subtotal * 15 / 115, 2);
+        $lat = $request->filled('lat') ? (float) $request->lat : null;
+        $lng = $request->filled('lng') ? (float) $request->lng : null;
+        $gps = ($lat !== null && $lng !== null) ? "{$lat},{$lng}" : null;
 
-        $gps = ($request->filled('lat') && $request->filled('lng'))
-            ? $request->lat . ',' . $request->lng
-            : null;
-
+        $allowedMetaKeys = [
+            '_wc_order_attribution_utm_source',
+            '_af_media_source',
+            '_af_campaign',
+        ];
         $metaLookup = collect($request->input('meta_data', []))
-            ->mapWithKeys(fn ($m) => [($m['key'] ?? '') => $m['value'] ?? null]);
+            ->filter(fn ($m) => is_array($m) && in_array($m['key'] ?? '', $allowedMetaKeys, true))
+            ->mapWithKeys(fn ($m) => [$m['key'] => is_scalar($m['value'] ?? null) ? (string) $m['value'] : null]);
 
-        $initialStatus = $paymentMethod === 'cod'
-            ? 'cod'
-            : ($total <= 0 ? 'paid' : 'pending');
+        $pricing = app(CheckoutPricingService::class);
+        $wallet  = app(WalletService::class);
 
-        $order = DB::transaction(function () use (
-            $idempotencyKey,
-            $request,
-            $subtotal,
-            $deliveryFee,
-            $discount,
-            $walletAmount,
-            $codFee,
-            $verifiedCustomerId,
-            $gps,
-            $total,
-            $taxAmount,
-            $initialStatus,
-            $paymentMethod,
-            $enrichedItems,
-            $metaLookup,
-            $appliedCouponModel,
-            $products,
-            $storeService
-        ) {
-            // Immediate wallet debit only when no external card charge is pending;
-            // for card + partial wallet orders, PaymentController debits upon HMAC webhook success.
-            if ($walletAmount > 0 && $verifiedCustomerId && ($paymentMethod === 'cod' || $total <= 0)) {
-                if (!$storeService->debitWalletServerSide($verifiedCustomerId, $walletAmount)) {
-                    abort(response()->json(['message' => 'رصيد المحفظة غير كافٍ'], 422));
+        try {
+            $order = DB::transaction(function () use (
+                $request,
+                $idempotencyKey,
+                $settings,
+                $paymentMethod,
+                $normalizedPhone,
+                $verifiedCustomerId,
+                $lat,
+                $lng,
+                $gps,
+                $metaLookup,
+                $pricing,
+                $wallet
+            ) {
+                if ($idempotencyKey) {
+                    $existing = Order::where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
+                    if ($existing) {
+                        return $existing;
+                    }
                 }
-            }
 
-            if ($appliedCouponModel) {
-                $appliedCouponModel->increment('usage_count');
-            }
+                $priced = $pricing->validateAndPriceItems(
+                    $request->input('items', []),
+                    $settings,
+                    $normalizedPhone,
+                    $verifiedCustomerId
+                );
 
-            foreach ($enrichedItems as $item) {
-                /** @var Product|null $p */
-                $p = $products->get($item['id']);
-                if ($p) {
-                    $p->increment('total_sales', $item['quantity']);
-                    if ($p->manage_stock && $p->stock_quantity !== null) {
-                        $newQty = max(0, $p->stock_quantity - $item['quantity']);
-                        $p->update([
-                            'stock_quantity' => $newQty,
-                            'stock_status'   => $newQty > 0 ? 'instock' : 'outofstock',
+                $subtotal         = $priced['subtotal'];
+                $enrichedItems    = $priced['items'];
+                $productIds       = $priced['product_ids'];
+                $itemSubtotals    = $priced['item_subtotals'];
+                $lockedProducts   = $priced['locked_products'];
+                $lockedVariations = $priced['locked_variations'];
+
+                $deliveryFee = $pricing->resolveDeliveryFee(
+                    $settings,
+                    (string) $request->city,
+                    $subtotal,
+                    $normalizedPhone,
+                    $lat,
+                    $lng
+                );
+
+                $discount           = 0.0;
+                $appliedCouponModel = null;
+                $appliedCouponCode  = null;
+
+                if ($request->filled('coupon_code')) {
+                    $couponEval = Coupon::evaluate(
+                        (string) $request->coupon_code,
+                        $subtotal,
+                        $productIds,
+                        $itemSubtotals,
+                        lockRow: true
+                    );
+                    if (!$couponEval['valid']) {
+                        throw ValidationException::withMessages([
+                            'coupon_code' => [$couponEval['message'] ?? 'كود الخصم غير صالح'],
+                        ]);
+                    }
+                    $discount = (float) $couponEval['data']['discount_amount'];
+                    if (!empty($couponEval['data']['free_shipping'])) {
+                        $deliveryFee = 0.0;
+                    }
+                    $appliedCouponModel = $couponEval['coupon'] ?? null;
+                    $appliedCouponCode  = $appliedCouponModel?->code;
+                }
+
+                $codFee              = ($paymentMethod === 'cod' && $settings->cod_fee_enabled) ? (float) $settings->cod_fee_amount : 0.0;
+                $payableBeforeWallet = max(0.0, round($subtotal + $deliveryFee + $codFee - $discount, 2));
+                $walletAmount        = 0.0;
+
+                if ($request->filled('wallet_amount') && $verifiedCustomerId) {
+                    $lockedCustomer = Customer::where('id', $verifiedCustomerId)->lockForUpdate()->first();
+                    $realBalance    = $lockedCustomer ? (float) $lockedCustomer->wallet_balance : 0.0;
+                    $requested      = (float) $request->wallet_amount;
+                    $walletAmount   = round(max(0.0, min($requested, $realBalance, $payableBeforeWallet)), 2);
+                }
+
+                $total         = max(0.0, round($payableBeforeWallet - $walletAmount, 2));
+                $taxAmount     = $pricing->calculateVatAfterDiscount($subtotal, $discount);
+                $initialStatus = $paymentMethod === 'cod' ? 'cod' : ($total <= 0 ? 'paid' : 'pending');
+
+                if ($appliedCouponModel) {
+                    $appliedCouponModel->increment('usage_count');
+                }
+
+                if ($priced['welcome_gift_claimed'] && $normalizedPhone !== '') {
+                    WelcomeOfferClaim::firstOrCreate(
+                        ['phone' => $normalizedPhone],
+                        ['coupon_code' => 'GIFT']
+                    );
+                }
+
+                foreach ($enrichedItems as $item) {
+                    $qty = (int) $item['quantity'];
+                    if (!empty($item['variation_id'])) {
+                        $v = $lockedVariations->get($item['variation_id']);
+                        if ($v && $v->stock_quantity !== null) {
+                            $newVarQty = max(0, (int) $v->stock_quantity - $qty);
+                            $v->update([
+                                'stock_quantity' => $newVarQty,
+                                'stock_status'   => $newVarQty > 0 ? 'instock' : 'outofstock',
+                            ]);
+                        }
+                    }
+
+                    $p = $lockedProducts->get($item['id']);
+                    if ($p) {
+                        $updates = ['total_sales' => (int) $p->total_sales + $qty];
+                        if (empty($item['variation_id']) && $p->manage_stock && $p->stock_quantity !== null) {
+                            $newQty = max(0, (int) $p->stock_quantity - $qty);
+                            $updates['stock_quantity'] = $newQty;
+                            $updates['stock_status']   = $newQty > 0 ? 'instock' : 'outofstock';
+                        }
+                        $p->update($updates);
+                    }
+                }
+
+                $order = Order::create([
+                    'idempotency_key'          => $idempotencyKey,
+                    'customer_name'            => $request->customer_name,
+                    'customer_phone'           => $normalizedPhone ?: $request->customer_phone,
+                    'customer_email'           => $request->customer_email,
+                    'address'                  => $request->address,
+                    'city'                     => $request->city,
+                    'subtotal'                 => $subtotal,
+                    'delivery_fee'             => $deliveryFee,
+                    'discount'                 => $discount,
+                    'coupon_code'              => $appliedCouponCode,
+                    'wallet_amount'            => $walletAmount,
+                    'cod_fee'                  => $codFee,
+                    'woo_customer_id'          => $verifiedCustomerId,
+                    'delivery_type'            => $request->delivery_type,
+                    'gps_coordinates'          => $gps,
+                    'total'                    => $total,
+                    'tax_amount'               => $taxAmount,
+                    'status'                   => $initialStatus,
+                    'inventory_deducted'       => true,
+                    'delivery_status'          => 'pending',
+                    'payment_method'           => ($paymentMethod === 'card' && $total <= 0) ? 'wallet' : $paymentMethod,
+                    'source'                   => $request->input('source', 'app'),
+                    'notes'                    => $request->notes,
+                    'items'                    => $enrichedItems,
+                    'attribution_source'       => $metaLookup->get('_wc_order_attribution_utm_source'),
+                    'attribution_media_source' => $metaLookup->get('_af_media_source'),
+                    'attribution_campaign'     => $metaLookup->get('_af_campaign'),
+                ]);
+
+                if ($walletAmount > 0 && $verifiedCustomerId && ($paymentMethod === 'cod' || $total <= 0)) {
+                    if (!$wallet->debit($verifiedCustomerId, $walletAmount, "خصم لطلب #{$order->id}", $order->id)) {
+                        throw ValidationException::withMessages([
+                            'wallet_amount' => ['رصيد المحفظة غير كافٍ'],
                         ]);
                     }
                 }
-            }
 
-            return Order::create([
-                'idempotency_key'          => $idempotencyKey,
-                'customer_name'            => $request->customer_name,
-                'customer_phone'           => $request->customer_phone,
-                'customer_email'           => $request->customer_email,
-                'address'                  => $request->address,
-                'city'                     => $request->city,
-                'subtotal'                 => $subtotal,
-                'delivery_fee'             => $deliveryFee,
-                'discount'                 => $discount,
-                'wallet_amount'            => $walletAmount,
-                'cod_fee'                  => $codFee,
-                'woo_customer_id'          => $verifiedCustomerId ?? $request->woo_customer_id,
-                'delivery_type'            => $request->delivery_type,
-                'gps_coordinates'          => $gps,
-                'total'                    => $total,
-                'tax_amount'               => $taxAmount,
-                'status'                   => $initialStatus,
-                'delivery_status'          => 'pending',
-                'payment_method'           => $paymentMethod,
-                'source'                   => $request->input('source', 'app'),
-                'notes'                    => $request->notes,
-                'items'                    => $enrichedItems,
-                'attribution_source'       => $metaLookup->get('_wc_order_attribution_utm_source'),
-                'attribution_media_source' => $metaLookup->get('_af_media_source'),
-                'attribution_campaign'     => $metaLookup->get('_af_campaign'),
-            ]);
-        });
+                return $order;
+            });
+        } catch (ValidationException $e) {
+            return response()->json([
+                'message' => collect($e->errors())->flatten()->first() ?? 'بيانات الطلب غير صالحة',
+                'errors'  => $e->errors(),
+            ], 422);
+        }
 
-        if ($paymentMethod === 'cod' || $total <= 0) {
+        if ($order->status === 'cod' || $order->status === 'paid') {
+            app(OrderLifecycleService::class)->sendSnapchatPurchaseOnce($order);
+
             return response()->json([
                 'order_id'       => $order->id,
                 'access_key'     => $order->access_key,
-                'payment_method' => $paymentMethod === 'cod' ? 'cod' : 'wallet',
+                'payment_method' => $order->payment_method,
                 'status'         => $order->status,
             ]);
         }
@@ -246,6 +276,7 @@ class OrderController extends Controller
         $intention = $this->createPaymobIntention($order, $request->input('return_url_base'));
         if (!$intention) {
             $order->update(['status' => 'failed']);
+            app(OrderLifecycleService::class)->restoreResources($order);
             return response()->json(['message' => 'فشل التواصل مع بوابة الدفع'], 500);
         }
 
@@ -258,31 +289,23 @@ class OrderController extends Controller
         ]);
     }
 
-    /**
-     * GET /api/paymob-orders?phone=05xxxxxxxx
-     * Customer order history (used by Next.js /account/orders and app).
-     */
     public function customerOrders(Request $request)
     {
-        $phone = $request->query('phone');
-        if (!$phone) {
+        $phone = (string) $request->query('phone', '');
+        if ($phone === '') {
             return response()->json(['message' => 'phone required'], 422);
         }
 
         $this->authorizeCustomerPhone($request, $phone);
 
-        $digits = preg_replace('/\D/', '', $phone);
-        $core = preg_replace('/^(00966|966|0)/', '', $digits);
-        $variants = array_unique(["0{$core}", "+966{$core}", "966{$core}", $core]);
+        $variants = Order::phoneVariants($phone);
+        if (empty($variants)) {
+            return response()->json(['message' => 'رقم الجوال غير صحيح'], 422);
+        }
 
         $orders = Order::query()
-            ->where(function ($q) use ($variants) {
-                foreach ($variants as $v) {
-                    $q->orWhere('customer_phone', 'like', "%{$v}");
-                }
-            })
+            ->whereIn('customer_phone', $variants)
             ->where(function ($q) {
-                // Exclude abandoned card payment attempts that were never completed
                 $q->where('payment_method', '!=', 'card')
                     ->orWhereNotIn('status', ['pending', 'failed']);
             })
@@ -295,10 +318,7 @@ class OrderController extends Controller
         return response()->json($orders);
     }
 
-    /**
-     * GET /api/paymob-orders/{id}?key=...
-     */
-    public function show(Request $request, $orderId)
+    public function show(Request $request, int $orderId)
     {
         $order = Order::find($orderId);
         if (!$order) {
@@ -306,17 +326,14 @@ class OrderController extends Controller
         }
 
         $providedKey = (string) $request->query('key', '');
-        if (!empty($order->access_key) && ($providedKey === '' || !hash_equals($order->access_key, $providedKey))) {
+        if (empty($order->access_key) || $providedKey === '' || !hash_equals($order->access_key, $providedKey)) {
             return response()->json(['message' => 'غير مصرح بعرض هذا الطلب'], 403);
         }
 
         return response()->json($this->formatOrder($order));
     }
 
-    /**
-     * GET /api/paymob-orders/{id}/status?key=...
-     */
-    public function status(Request $request, $orderId)
+    public function status(Request $request, int $orderId)
     {
         $order = Order::with('payment')->find($orderId);
         if (!$order) {
@@ -324,28 +341,28 @@ class OrderController extends Controller
         }
 
         $providedKey = (string) $request->query('key', '');
-        if ($order->source === 'web' && !empty($order->access_key) && ($providedKey === '' || !hash_equals($order->access_key, $providedKey))) {
+        if (empty($order->access_key) || $providedKey === '' || !hash_equals($order->access_key, $providedKey)) {
             return response()->json(['message' => 'غير مصرح بعرض حالة الطلب'], 403);
         }
 
         return response()->json([
-            'order_id'     => $order->id,
-            'status'       => $order->status,
-            'woo_order_id' => $order->woo_order_id,
+            'order_id'        => $order->id,
+            'status'          => $order->status,
+            'delivery_status' => $order->delivery_status,
+            'woo_order_id'    => $order->woo_order_id,
         ]);
     }
 
-    /**
-     * GET /api/delivery-eligibility?phone=05xxxxxxxx
-     */
     public function deliveryEligibility(Request $request)
     {
-        $phone = (string) $request->query('phone', '');
-        if (trim($phone) === '') {
+        $phone = trim((string) $request->query('phone', ''));
+        if ($phone === '') {
             return response()->json(['message' => 'phone required'], 422);
         }
 
-        return response()->json(['eligible' => false]);
+        return response()->json(
+            app(CheckoutPricingService::class)->checkFirstOrderDeliveryEligibility($phone)
+        );
     }
 
     public function track(Request $request)
@@ -353,35 +370,28 @@ class OrderController extends Controller
         return response()->json(['message' => 'Deprecated WooCommerce endpoint'], 410);
     }
 
-    /**
-     * POST /api/orders/public-track
-     * Allows a customer to track an order by order_number (id) + customer phone.
-     */
     public function publicTrack(Request $request)
     {
         $orderNumber = trim((string) $request->input('order_number', ''));
-        $phone = trim((string) $request->input('phone', ''));
+        $phone       = trim((string) $request->input('phone', ''));
 
         if ($orderNumber === '' || $phone === '') {
             return response()->json(['message' => 'رقم الطلب ورقم الجوال مطلوبان'], 422);
         }
 
-        $digits = preg_replace('/\D/', '', $phone);
-        $core = preg_replace('/^(00966|966|0)/', '', $digits);
-        if (strlen($core) < 7) {
+        $variants = Order::phoneVariants($phone);
+        if (empty($variants)) {
             return response()->json(['message' => 'رقم الجوال غير صحيح'], 422);
         }
 
         $orderId = (int) ltrim($orderNumber, '#');
-        $variants = array_unique(["0{$core}", "+966{$core}", "966{$core}", $core]);
+        if ($orderId <= 0) {
+            return response()->json(['message' => 'رقم الطلب غير صحيح'], 422);
+        }
 
         $order = Order::query()
             ->where('id', $orderId)
-            ->where(function ($q) use ($variants) {
-                foreach ($variants as $v) {
-                    $q->orWhere('customer_phone', 'like', "%{$v}");
-                }
-            })
+            ->whereIn('customer_phone', $variants)
             ->first();
 
         if (!$order) {
@@ -411,6 +421,7 @@ class OrderController extends Controller
             'delivery_fee'    => (float) $o->delivery_fee,
             'cod_fee'         => (float) $o->cod_fee,
             'discount'        => (float) $o->discount,
+            'wallet_amount'   => (float) $o->wallet_amount,
             'total'           => (float) $o->total,
             'payment_method'  => $o->payment_method,
             'notes'           => $o->notes,
@@ -447,7 +458,6 @@ class OrderController extends Controller
     private function createPaymobIntention(Order $order, ?string $returnUrlBase = null): ?array
     {
         $amountCents = (int) round((float) $order->total * 100);
-
         $payload = [
             'amount'          => $amountCents,
             'currency'        => config('services.paymob.currency', 'SAR'),
@@ -494,8 +504,12 @@ class OrderController extends Controller
             return null;
         }
 
-        $clientSecret  = $intentionRes->json()['client_secret'];
+        $clientSecret  = $intentionRes->json()['client_secret'] ?? null;
         $paymobOrderId = (string) ($intentionRes->json()['intention_order_id'] ?? '');
+        if (!$clientSecret) {
+            Log::error('PayMob intention missing client_secret', ['body' => $intentionRes->body()]);
+            return null;
+        }
 
         Payment::create([
             'order_id'        => $order->id,

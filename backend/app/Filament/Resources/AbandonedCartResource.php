@@ -23,7 +23,8 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Textarea;
 use Filament\Notifications\Notification;
-use Illuminate\Support\Facades\Http;
+use App\Http\Controllers\Api\AbandonedCartController;
+use Illuminate\Http\Request;
 
 class AbandonedCartResource extends Resource
 {
@@ -279,74 +280,26 @@ class AbandonedCartResource extends Resource
                             ->rows(2),
                     ])
                     ->action(function (AbandonedCart $record, array $data) {
-                        $items = is_array($record->cart_items)
-                            ? $record->cart_items
-                            : json_decode($record->cart_items, true);
-
-                        $lineItems = collect($items)
-                            ->map(fn($i) => [
-                                'product_id' => (int) ($i['product_id'] ?? $i['id'] ?? 0),
-                                'quantity'   => (int) ($i['qty'] ?? $i['quantity'] ?? 1),
-                            ])
-                            ->filter(fn($i) => $i['product_id'] > 0)
-                            ->values()
-                            ->toArray();
-
-                        if (empty($lineItems)) {
-                            Notification::make()->title('لا توجد منتجات صالحة')->danger()->send();
-                            return;
-                        }
-
-                        $paymentTitle = $data['payment_method'] === 'cod' ? 'الدفع عند الاستلام' : 'تحويل بنكي';
-
-                        $body = [
-                            'status'               => 'pending',
-                            'payment_method'       => $data['payment_method'],
-                            'payment_method_title' => $paymentTitle,
-                            'set_paid'             => false,
-                            'billing' => [
-                                'first_name' => $record->name ?: 'عميل',
-                                'phone'      => $record->phone,
-                                'address_1'  => $data['address'] ?: 'يحدد لاحقاً',
-                                'city'       => $data['city'] ?: 'الرياض',
-                                'state'      => 'SA',
-                                'country'    => 'SA',
-                            ],
-                            'line_items'    => $lineItems,
-                            'customer_note' => 'محوّل من سلة مهجورة'
-                                . ($data['notes'] ? ' — ' . $data['notes'] : ''),
-                            'meta_data' => [
-                                ['key' => '_source', 'value' => 'abandoned_cart_recovery'],
-                            ],
-                        ];
-
-                        $wooKey    = config('services.woocommerce.key');
-                        $wooSecret = config('services.woocommerce.secret');
-                        $wooUrl    = rtrim(config('services.woocommerce.url'), '/');
-
-                        // See App\Support\OriginHttp — same-server
-                        // PHP->WooCommerce requests get a flat 403 from
-                        // this host; shell `curl` is unaffected.
-                        $response = new \App\Support\OriginHttpResponse(\App\Support\OriginHttp::post(
-                            "{$wooUrl}/wp-json/wc/v3/orders",
-                            $body,
-                            basicAuth: [$wooKey, $wooSecret],
-                            timeout: 20,
-                        ));
-
-                        if (!$response->successful()) {
-                            Notification::make()->title('فشل إنشاء الطلب')->danger()->send();
-                            return;
-                        }
-
-                        $wooOrderId = $response->json('id');
-                        $record->update([
-                            'status'       => AbandonedCart::STATUS_CONVERTED,
-                            'woo_order_id' => $wooOrderId,
+                        $req = Request::create("/api/abandoned-cart/{$record->id}/convert", "POST", [
+                            "payment_method" => $data["payment_method"],
+                            "address"        => $data["address"] ?: "يحدد لاحقاً",
+                            "city"           => $data["city"] ?: "الرياض",
+                            "notes"          => $data["notes"] ?? null,
                         ]);
 
+                        $res  = app(AbandonedCartController::class)->convertToOrder($req, $record);
+                        $body = $res->getData(true);
+
+                        if ($res->getStatusCode() >= 400 || empty($body["success"])) {
+                            Notification::make()
+                                ->title($body["error"] ?? "فشل إنشاء الطلب")
+                                ->danger()
+                                ->send();
+                            return;
+                        }
+
                         Notification::make()
-                            ->title('تم إنشاء الطلب #' . $wooOrderId . ' بنجاح')
+                            ->title("تم إنشاء الطلب #" . ($body["order_id"] ?? "") . " بنجاح")
                             ->success()
                             ->send();
                     }),

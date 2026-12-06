@@ -18,14 +18,11 @@ class PhoneOtpResource extends Resource
     protected static ?string $model = PhoneOtp::class;
 
     protected static string|\BackedEnum|null $navigationIcon = 'heroicon-o-key';
-    protected static ?string $navigationLabel  = 'رموز التحقق (OTP)';
-    protected static ?string $modelLabel       = 'رمز تحقق';
-    protected static ?string $pluralModelLabel = 'رموز التحقق (OTP)';
+    protected static ?string $navigationLabel  = 'سجل رموز التحقق (OTP)';
+    protected static ?string $modelLabel       = 'سجل تحقق';
+    protected static ?string $pluralModelLabel = 'سجل رموز التحقق (OTP)';
     protected static ?int    $navigationSort   = 3;
 
-    // Temporary — only useful while SMS sending isn't wired up to a real
-    // provider yet. Remove this resource once Digital Saudi (or whichever
-    // provider) is connected and actually delivering the SMS.
     public static function form(Schema $form): Schema
     {
         return $form->components([]);
@@ -42,14 +39,22 @@ class PhoneOtpResource extends Resource
                     ->default('—')->toggleable(isToggledHiddenByDefault: true)
                     ->limit(60)->tooltip(fn ($state) => $state),
                 Tables\Columns\TextColumn::make('code')->label('الرمز')
-                    ->copyable()->copyMessage('تم نسخ الرمز')
-                    ->weight('bold')->size('lg'),
+                    ->formatStateUsing(fn () => '••••')
+                    ->color('gray'),
                 Tables\Columns\TextColumn::make('attempts')->label('المحاولات الخاطئة'),
                 Tables\Columns\TextColumn::make('expires_at')->label('ينتهي في')->dateTime('H:i:s'),
                 Tables\Columns\TextColumn::make('consumed_at')->label('الحالة')
                     ->badge()
-                    ->formatStateUsing(fn ($state) => $state ? 'تم استخدامه' : 'ساري')
-                    ->color(fn ($state) => $state ? 'gray' : 'success'),
+                    ->formatStateUsing(function ($state, PhoneOtp $record) {
+                        if ($state) return 'تم استخدامه';
+                        if ($record->expires_at && $record->expires_at->isPast()) return 'منتهي';
+                        return 'ساري';
+                    })
+                    ->color(function ($state, PhoneOtp $record) {
+                        if ($state) return 'gray';
+                        if ($record->expires_at && $record->expires_at->isPast()) return 'danger';
+                        return 'success';
+                    }),
                 Tables\Columns\TextColumn::make('created_at')->label('وقت الإرسال')->dateTime('d/m/Y H:i:s')->sortable(),
             ])
             ->defaultSort('created_at', 'desc')

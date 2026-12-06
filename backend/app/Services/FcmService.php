@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
@@ -12,13 +13,10 @@ class FcmService
 
     public function __construct()
     {
-        $this->projectId    = config('services.firebase.project_id', '');
-        $this->credentialPath = config('services.firebase.credential_path', '');
+        $this->projectId      = (string) config('services.firebase.project_id', '');
+        $this->credentialPath = (string) config('services.firebase.credential_path', '');
     }
 
-    /**
-     * Send notification to a single device token.
-     */
     public function sendToDevice(string $deviceToken, string $title, string $body, array $data = []): bool
     {
         try {
@@ -38,11 +36,12 @@ class FcmService
                 ],
             ];
 
-            $res = Http::withToken($token)
+            $res = Http::timeout(10)
+                ->withToken($token)
                 ->post("https://fcm.googleapis.com/v1/projects/{$this->projectId}/messages:send", $payload);
 
             if ($res->failed()) {
-                Log::warning('FCM sendToDevice failed', ['body' => $res->body()]);
+                Log::warning('FCM sendToDevice failed', ['status' => $res->status(), 'body' => $res->body()]);
                 return false;
             }
 
@@ -53,9 +52,6 @@ class FcmService
         }
     }
 
-    /**
-     * Send notification to a topic (e.g. 'promotions').
-     */
     public function sendToTopic(string $topic, string $title, string $body, array $data = []): bool
     {
         try {
@@ -75,11 +71,12 @@ class FcmService
                 ],
             ];
 
-            $res = Http::withToken($token)
+            $res = Http::timeout(10)
+                ->withToken($token)
                 ->post("https://fcm.googleapis.com/v1/projects/{$this->projectId}/messages:send", $payload);
 
             if ($res->failed()) {
-                Log::warning('FCM send failed', ['body' => $res->body()]);
+                Log::warning('FCM send failed', ['status' => $res->status(), 'body' => $res->body()]);
                 return false;
             }
 
@@ -92,14 +89,23 @@ class FcmService
 
     private function getAccessToken(): ?string
     {
-        if (!file_exists($this->credentialPath)) {
+        $cached = Cache::get('fcm_oauth_access_token');
+        if (is_string($cached) && $cached !== '') {
+            return $cached;
+        }
+
+        if ($this->credentialPath === '' || !file_exists($this->credentialPath)) {
             Log::warning('FCM: credential file not found at ' . $this->credentialPath);
             return null;
         }
 
-        $creds = json_decode(file_get_contents($this->credentialPath), true);
+        $creds = json_decode((string) file_get_contents($this->credentialPath), true);
+        if (!is_array($creds) || empty($creds['client_email']) || empty($creds['private_key'])) {
+            Log::warning('FCM: invalid service account JSON');
+            return null;
+        }
 
-        $now = time();
+        $now   = time();
         $claim = [
             'iss'   => $creds['client_email'],
             'scope' => 'https://www.googleapis.com/auth/firebase.messaging',
@@ -109,24 +115,29 @@ class FcmService
         ];
 
         $jwt = $this->buildJwt($creds['private_key'], $claim);
-
-        $res = Http::asForm()->post('https://oauth2.googleapis.com/token', [
+        $res = Http::timeout(10)->asForm()->post('https://oauth2.googleapis.com/token', [
             'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
             'assertion'  => $jwt,
         ]);
 
-        return $res->json('access_token');
+        $accessToken = $res->json('access_token');
+        if (is_string($accessToken) && $accessToken !== '') {
+            Cache::put('fcm_oauth_access_token', $accessToken, now()->addMinutes(55));
+            return $accessToken;
+        }
+
+        return null;
     }
 
     private function buildJwt(string $privateKey, array $claims): string
     {
-        $header  = $this->base64url(json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
-        $payload = $this->base64url(json_encode($claims));
-        $toSign  = "$header.$payload";
+        $header  = $this->base64url((string) json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
+        $payload = $this->base64url((string) json_encode($claims));
+        $toSign  = "{$header}.{$payload}";
 
         openssl_sign($toSign, $signature, $privateKey, OPENSSL_ALGO_SHA256);
 
-        return "$toSign." . $this->base64url($signature);
+        return "{$toSign}." . $this->base64url($signature);
     }
 
     private function base64url(string $data): string

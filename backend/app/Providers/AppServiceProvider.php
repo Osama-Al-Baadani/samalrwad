@@ -7,6 +7,7 @@ use App\Models\Banner;
 use App\Models\BrandSetting;
 use App\Models\BrowseSection;
 use App\Models\Category;
+use App\Models\Customer;
 use App\Models\DeliveryZone;
 use App\Models\Faq;
 use App\Models\HomeDepartment;
@@ -20,42 +21,39 @@ use App\Models\ProductVariation;
 use App\Models\Tag;
 use App\Support\StorefrontCache;
 use Filament\Support\Facades\FilamentTimezone;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
-    /**
-     * Register any application services.
-     */
     public function register(): void
     {
         //
     }
 
-    /**
-     * Bootstrap any application services.
-     */
     public function boot(): void
     {
-        // Everything is stored/computed in UTC (app.timezone stays UTC) —
-        // this only changes how Filament *displays* dates/times, converting
-        // them to Riyadh local time, without touching what's actually saved
-        // or how any date math elsewhere in the app works.
         FilamentTimezone::set('Asia/Riyadh');
 
         if ($this->app->environment('production')) {
             URL::forceScheme('https');
         }
 
-        // Ensure Storage::disk('public')->url(...) matches the active request host/port (e.g. :8000 vs :8001)
-        if (!$this->app->runningInConsole() && request()->getHost()) {
+        // Always base public storage URLs on configured APP_URL rather than
+        // request()->getSchemeAndHttpHost(), preventing internal server calls
+        // from poisoning cached catalog image URLs.
+        $configuredAppUrl = rtrim((string) config('app.url', ''), '/');
+        if ($configuredAppUrl !== '') {
             config([
-                'filesystems.disks.public.url' => rtrim(request()->getSchemeAndHttpHost(), '/') . '/storage',
+                'filesystems.disks.public.url' => $configuredAppUrl . '/storage',
             ]);
         }
 
-        // Allow Livewire temporary upload previews for modern image extensions (.avif, .jfif, .heic, etc.)
+        $this->configureRateLimiters();
+
         $previewMimes = config('livewire.temporary_file_upload.preview_mimes', []);
         config([
             'livewire.temporary_file_upload.preview_mimes' => array_values(array_unique(array_merge(
@@ -64,8 +62,6 @@ class AppServiceProvider extends ServiceProvider
             ))),
         ]);
 
-        // Automatically bump storefront cache version & notify Next.js whenever
-        // any catalog, banner, section, or store configuration model changes.
         $storefrontModels = [
             Product::class,
             ProductVariation::class,
@@ -90,5 +86,48 @@ class AppServiceProvider extends ServiceProvider
             $modelClass::saved($bump);
             $modelClass::deleted($bump);
         }
+    }
+
+    private function configureRateLimiters(): void
+    {
+        RateLimiter::for('api-general', function (Request $request) {
+            return Limit::perMinute(120)->by($request->ip());
+        });
+
+        RateLimiter::for('otp-send', function (Request $request) {
+            $phone = Customer::normalizePhone((string) $request->input('phone', ''));
+            $ip    = (string) $request->ip();
+
+            return [
+                Limit::perMinute(5)->by("otp-ip:{$ip}"),
+                Limit::perDay(25)->by("otp-ip-day:{$ip}"),
+                Limit::perMinute(2)->by("otp-phone:{$phone}"),
+                Limit::perDay(6)->by("otp-phone-day:{$phone}"),
+            ];
+        });
+
+        RateLimiter::for('otp-verify', function (Request $request) {
+            $phone = Customer::normalizePhone((string) $request->input('phone', ''));
+            return [
+                Limit::perMinute(10)->by("otp-verify-ip:{$request->ip()}"),
+                Limit::perMinute(6)->by("otp-verify-phone:{$phone}"),
+            ];
+        });
+
+        RateLimiter::for('auth-login', function (Request $request) {
+            $phone = Customer::normalizePhone((string) $request->input('phone', ''));
+            return [
+                Limit::perMinute(10)->by("login-ip:{$request->ip()}"),
+                Limit::perMinute(5)->by("login-phone:{$phone}|{$request->ip()}"),
+            ];
+        });
+
+        RateLimiter::for('welcome-coupon', function (Request $request) {
+            return Limit::perMinute(3)->by("welcome-coupon:{$request->ip()}");
+        });
+
+        RateLimiter::for('public-lookup', function (Request $request) {
+            return Limit::perMinute(20)->by("lookup:{$request->ip()}");
+        });
     }
 }

@@ -13,6 +13,7 @@ class ViewOrder extends ViewRecord
     protected function getHeaderActions(): array
     {
         return [
+            OrderResource::makeUpdateStatusAction(),
             Action::make('print')
                 ->label('طباعة / PDF')
                 ->icon('heroicon-o-printer')

@@ -1,7 +1,7 @@
 <?php
 
-use App\Http\Controllers\PrintOrderController;
 use App\Http\Controllers\PrintAbandonedCartController;
+use App\Http\Controllers\PrintOrderController;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Storage;
 
@@ -9,10 +9,16 @@ Route::get('/', function () {
     return view('welcome');
 });
 
-Route::get('/orders/{id}/print', PrintOrderController::class)->name('orders.print');
-Route::get('/abandoned-carts/{id}/print', PrintAbandonedCartController::class)->name('abandoned-cart.print');
+Route::middleware('auth')->group(function () {
+    Route::get('/orders/{id}/print', PrintOrderController::class)
+        ->whereNumber('id')
+        ->name('orders.print');
 
-// Fallback static server when public/storage symlink is absent (e.g. Windows without elevated symlink privilege)
+    Route::get('/abandoned-carts/{id}/print', PrintAbandonedCartController::class)
+        ->whereNumber('id')
+        ->name('abandoned-cart.print');
+});
+
 Route::get('/storage/{path}', function (string $path) {
     $disk = Storage::disk('public');
     abort_unless(!str_contains($path, '..') && $disk->exists($path), 404);

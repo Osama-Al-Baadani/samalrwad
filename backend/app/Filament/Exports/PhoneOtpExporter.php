@@ -15,7 +15,7 @@ class PhoneOtpExporter extends Exporter
     {
         return [
             ExportColumn::make('phone')->label('الجوال'),
-            ExportColumn::make('code')->label('الرمز'),
+            ExportColumn::make('ip_address')->label('عنوان IP'),
             ExportColumn::make('attempts')->label('المحاولات الخاطئة'),
             ExportColumn::make('expires_at')->label('ينتهي في'),
             ExportColumn::make('consumed_at')->label('تم استخدامه في'),

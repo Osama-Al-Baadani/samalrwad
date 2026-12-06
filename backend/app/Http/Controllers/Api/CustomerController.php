@@ -9,27 +9,30 @@ use App\Models\Coupon;
 use App\Models\Customer;
 use App\Models\CustomerAuthToken;
 use App\Models\Order;
-use App\Models\Product;
+use App\Models\WalletTransaction;
 use App\Models\WelcomeOfferClaim;
+use App\Services\CheckoutPricingService;
+use App\Services\OrderLifecycleService;
+use App\Services\WalletService;
 use App\Services\WooCommerceService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class CustomerController extends Controller
 {
     use AuthorizesCustomer;
 
-    // POST /api/auth/login
     public function login(Request $request)
     {
         $request->validate([
-            'phone'    => 'required|string',
-            'password' => 'required|string',
+            'phone'    => 'required|string|max:30',
+            'password' => 'required|string|max:128',
         ]);
 
-        $phone = Customer::normalizePhone($request->phone);
+        $phone    = Customer::normalizePhone($request->phone);
         $customer = Customer::where('phone', $phone)->where('is_active', true)->first();
 
         if (!$customer || empty($customer->password) || !Hash::check($request->password, $customer->password)) {
@@ -37,33 +40,45 @@ class CustomerController extends Controller
         }
 
         $token = CustomerAuthToken::issue($customer->id, $customer->phone);
+
         return response()->json($customer->toApiArray($token));
     }
 
-    // GET /api/customers/find?phone=05xxxxxxxx
+    public function logout(Request $request)
+    {
+        $revoked = CustomerAuthToken::revoke($request->bearerToken());
+        return response()->json(['ok' => true, 'revoked' => $revoked]);
+    }
+
     public function findByPhone(Request $request)
     {
-        $phone = $request->query('phone');
-        if (!$phone) {
+        $phone = trim((string) $request->query('phone', ''));
+        if ($phone === '') {
             return response()->json(['message' => 'phone required'], 422);
         }
 
-        $normalized = Customer::normalizePhone($phone);
-        $core = preg_replace('/^0/', '', $normalized);
-        $variants = ["0{$core}", "+966{$core}", "966{$core}", $core];
+        $variants = Order::phoneVariants($phone);
+        if (empty($variants)) {
+            return response()->json(['message' => 'رقم الجوال غير صحيح'], 422);
+        }
 
-        $hasOrders = Order::whereIn('status', ['paid', 'cod', 'shipped', 'delivered', 'confirmed'])
-            ->where(function ($q) use ($variants) {
-                foreach ($variants as $v) {
-                    $q->orWhere('customer_phone', 'like', "%{$v}");
-                }
-            })->exists();
+        $normalized = Customer::normalizePhone($phone);
+        $hasOrders  = Order::customerHasPreviousOrders($normalized);
 
         $customer = Customer::where('phone', $normalized)->first();
         if ($customer) {
-            $data = $customer->toApiArray();
-            $data['has_previous_orders'] = $hasOrders;
-            return response()->json($data);
+            $verifiedId = CustomerAuthToken::resolve($request->bearerToken());
+            if ($verifiedId !== null && $verifiedId === (int) $customer->id) {
+                $data                        = $customer->toApiArray();
+                $data['has_previous_orders'] = $hasOrders;
+                return response()->json($data);
+            }
+
+            return response()->json([
+                'id'                  => $customer->id,
+                'exists'              => true,
+                'has_previous_orders' => $hasOrders,
+            ]);
         }
 
         if ($hasOrders) {
@@ -73,7 +88,6 @@ class CustomerController extends Controller
         return response()->json(null);
     }
 
-    // POST /api/customers
     public function createCustomer(Request $request)
     {
         $request->validate([
@@ -85,6 +99,10 @@ class CustomerController extends Controller
         ]);
 
         $phone = Customer::normalizePhone($request->phone);
+        if (!preg_match('/^05\d{8}$/', $phone)) {
+            return response()->json(['message' => 'رقم الجوال غير صحيح'], 422);
+        }
+
         if (Customer::where('phone', $phone)->exists()) {
             return response()->json(['message' => 'رقم الجوال مسجل مسبقاً'], 409);
         }
@@ -99,13 +117,19 @@ class CustomerController extends Controller
         ]);
 
         $token = CustomerAuthToken::issue($customer->id, $phone);
+
         return response()->json($customer->toApiArray($token, empty($customer->first_name)), 201);
     }
 
-    // PUT /api/customers/{id}
     public function updateCustomer(Request $request, int $id)
     {
-        $this->authorizeCustomerLenient($request, $id);
+        $this->authorizeCustomer($request, $id);
+
+        $request->validate([
+            'first_name' => 'nullable|string|max:150',
+            'last_name'  => 'nullable|string|max:150',
+            'email'      => 'nullable|email|max:255',
+        ]);
 
         $customer = Customer::find($id);
         if (!$customer) {
@@ -118,7 +142,6 @@ class CustomerController extends Controller
         } elseif ($request->has('billing.first_name')) {
             $updates['first_name'] = (string) $request->input('billing.first_name');
         }
-
         if ($request->has('last_name')) {
             $updates['last_name'] = (string) $request->input('last_name');
         }
@@ -133,10 +156,9 @@ class CustomerController extends Controller
         return response()->json($customer->fresh()->toApiArray());
     }
 
-    // GET /api/customers/{id}
     public function getCustomer(Request $request, int $id)
     {
-        $this->authorizeCustomerLenient($request, $id);
+        $this->authorizeCustomer($request, $id);
 
         $customer = Customer::find($id);
         if (!$customer) {
@@ -146,7 +168,6 @@ class CustomerController extends Controller
         return response()->json($customer->toApiArray());
     }
 
-    // GET /api/wallet/{id}
     public function walletBalance(Request $request, int $id)
     {
         $this->authorizeCustomer($request, $id);
@@ -159,21 +180,40 @@ class CustomerController extends Controller
         ]);
     }
 
-    // POST /api/wallet/{id}/credit (server-verified topups are handled via WalletTopupController + PayMob webhook)
+    public function walletTransactions(Request $request, int $id)
+    {
+        $this->authorizeCustomer($request, $id);
+
+        $txns = WalletTransaction::where('customer_id', $id)
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get()
+            ->map(fn (WalletTransaction $t) => [
+                'id'            => $t->id,
+                'type'          => $t->type,
+                'amount'        => (float) $t->amount,
+                'balance_after' => (float) $t->balance_after,
+                'order_id'      => $t->order_id,
+                'note'          => $t->note,
+                'created_at'    => $t->created_at?->toIso8601String(),
+            ])
+            ->values();
+
+        return response()->json($txns);
+    }
+
     public function walletCredit(Request $request, int $id)
     {
         $this->authorizeCustomer($request, $id);
         return response()->json(['message' => 'يرجى استخدام بوابة شحن المحفظة المباشرة'], 422);
     }
 
-    // POST /api/wallet/{id}/debit
     public function walletDebit(Request $request, int $id)
     {
         $this->authorizeCustomer($request, $id);
         return response()->json(['message' => 'يتم خصم المحفظة تلقائياً عند إنشاء الطلب'], 422);
     }
 
-    // POST /api/fcm-token
     public function saveFcmToken(Request $request)
     {
         $request->validate([
@@ -182,12 +222,13 @@ class CustomerController extends Controller
             'token'     => 'nullable|string|max:500',
         ]);
 
+        $phone = Customer::normalizePhone($request->phone);
+        $this->authorizeCustomerPhone($request, $phone);
+
         $fcmToken = $request->input('fcm_token') ?: $request->input('token');
         if (!$fcmToken) {
             return response()->json(['message' => 'fcm_token required'], 422);
         }
-
-        $phone = Customer::normalizePhone($request->phone);
 
         DB::table('customer_fcm_tokens')->updateOrInsert(
             ['phone' => $phone],
@@ -201,7 +242,6 @@ class CustomerController extends Controller
         return response()->json(['ok' => true]);
     }
 
-    // POST /api/orders (native COD / Wallet checkout for legacy app route)
     public function createOrder(Request $request)
     {
         $lineItems = $request->input('line_items', []);
@@ -209,156 +249,250 @@ class CustomerController extends Controller
             return response()->json(['message' => 'السلة فارغة'], 422);
         }
 
-        $productIds = collect($lineItems)->pluck('product_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
-        $products = Product::whereIn('id', $productIds)->where('status', 'publish')->get()->keyBy('id');
-
-        $subtotal = 0.0;
-        $items = [];
-        foreach ($lineItems as $li) {
-            $pid = (int) ($li['product_id'] ?? 0);
-            $qty = max(1, (int) ($li['quantity'] ?? 1));
-            $product = $products->get($pid);
-            if (!$product || $product->stock_status === 'outofstock') {
-                return response()->json(['message' => 'أحد المنتجات غير متوفر حالياً'], 422);
+        $idempotencyKey = $request->input('idempotency_key');
+        if ($idempotencyKey) {
+            $existing = Order::where('idempotency_key', $idempotencyKey)->first();
+            if ($existing) {
+                return response()->json([
+                    'id'         => $existing->id,
+                    'number'     => (string) $existing->id,
+                    'access_key' => $existing->access_key,
+                    'status'     => in_array($existing->status, ['cod', 'paid'], true) ? 'processing' : $existing->status,
+                    'total'      => (string) $existing->total,
+                    'line_items' => $existing->items ?? [],
+                ], 200);
             }
-            $price = (float) $product->price;
-            $subtotal += $price * $qty;
-            $items[] = [
-                'id'         => $product->id,
-                'name'       => $product->name,
-                'sku'        => $product->sku,
-                'image'      => $product->primary_image_url,
-                'quantity'   => $qty,
-                'price'      => $price,
-                'bundle_qty' => $product->bundle_qty,
-            ];
         }
 
-        $settings = AppSetting::current();
-        $deliveryFee = (float) ($request->input('shipping_lines.0.total', $settings->delivery_fee));
-        $discount = 0.0;
-        $couponCode = $request->input('coupon_lines.0.code');
-        $appliedCoupon = null;
+        $settings      = AppSetting::current();
+        $paymentMethod = $request->input('payment_method', 'cod') === 'card' ? 'card' : 'cod';
+        if ($paymentMethod === 'cod' && !$settings->cod_enabled) {
+            return response()->json(['message' => 'الدفع عند الاستلام غير متاح حالياً'], 422);
+        }
 
-        if ($couponCode) {
-            $eval = Coupon::evaluate((string) $couponCode, $subtotal, $productIds);
-            if ($eval['valid']) {
-                $discount = (float) $eval['data']['discount_amount'];
-                if (!empty($eval['data']['free_shipping'])) {
-                    $deliveryFee = 0.0;
+        $rawPhone        = (string) $request->input('billing.phone', '');
+        $normalizedPhone = Customer::normalizePhone($rawPhone);
+        $city            = (string) $request->input('billing.city', '');
+        $customerId      = $this->verifiedCustomerId($request, $request->input('customer_id'));
+
+        $pricing = app(CheckoutPricingService::class);
+        $wallet  = app(WalletService::class);
+
+        try {
+            $order = DB::transaction(function () use (
+                $request,
+                $idempotencyKey,
+                $lineItems,
+                $settings,
+                $paymentMethod,
+                $normalizedPhone,
+                $rawPhone,
+                $city,
+                $customerId,
+                $pricing,
+                $wallet
+            ) {
+                if ($idempotencyKey) {
+                    $existing = Order::where('idempotency_key', $idempotencyKey)->lockForUpdate()->first();
+                    if ($existing) {
+                        return $existing;
+                    }
                 }
-                $appliedCoupon = $eval['coupon'] ?? null;
-            }
-        }
 
-        $paymentMethod = $request->input('payment_method', 'cod');
-        $codFee = ($paymentMethod === 'cod' && $settings->cod_fee_enabled) ? (float) $settings->cod_fee_amount : 0.0;
+                $priced = $pricing->validateAndPriceItems(
+                    $lineItems,
+                    $settings,
+                    $normalizedPhone,
+                    $customerId
+                );
 
-        $customerId = $this->verifiedCustomerId($request, $request->input('customer_id'));
-        $walletAmount = 0.0;
-        $storeService = app(WooCommerceService::class);
-        if ($customerId && $request->filled('wallet_amount')) {
-            $realBal = $storeService->getRealWalletBalance($customerId);
-            $walletAmount = max(0.0, min((float) $request->wallet_amount, $realBal, $subtotal + $deliveryFee + $codFee - $discount));
-        }
+                $subtotal         = $priced['subtotal'];
+                $items            = $priced['items'];
+                $productIds       = $priced['product_ids'];
+                $itemSubtotals    = $priced['item_subtotals'];
+                $lockedProducts   = $priced['locked_products'];
+                $lockedVariations = $priced['locked_variations'];
 
-        $total = max(0.0, round($subtotal + $deliveryFee + $codFee - $discount - $walletAmount, 2));
-        $taxAmount = round($subtotal * 15 / 115, 2);
+                $deliveryFee = $pricing->resolveDeliveryFee(
+                    $settings,
+                    $city,
+                    $subtotal,
+                    $normalizedPhone,
+                    $request->filled('lat') ? (float) $request->input('lat') : null,
+                    $request->filled('lng') ? (float) $request->input('lng') : null
+                );
 
-        $order = DB::transaction(function () use (
-            $request,
-            $subtotal,
-            $deliveryFee,
-            $discount,
-            $walletAmount,
-            $codFee,
-            $customerId,
-            $total,
-            $taxAmount,
-            $paymentMethod,
-            $items,
-            $appliedCoupon,
-            $storeService
-        ) {
-            if ($walletAmount > 0 && $customerId) {
-                if (!$storeService->debitWalletServerSide($customerId, $walletAmount)) {
-                    abort(response()->json(['message' => 'تعذر الخصم من المحفظة'], 422));
+                $discount      = 0.0;
+                $couponCode    = $request->input('coupon_lines.0.code');
+                $appliedCoupon = null;
+
+                if ($couponCode) {
+                    $eval = Coupon::evaluate(
+                        (string) $couponCode,
+                        $subtotal,
+                        $productIds,
+                        $itemSubtotals,
+                        lockRow: true
+                    );
+                    if (!$eval['valid']) {
+                        throw ValidationException::withMessages([
+                            'coupon' => [$eval['message'] ?? 'كود الخصم غير صالح'],
+                        ]);
+                    }
+                    $discount = (float) $eval['data']['discount_amount'];
+                    if (!empty($eval['data']['free_shipping'])) {
+                        $deliveryFee = 0.0;
+                    }
+                    $appliedCoupon = $eval['coupon'] ?? null;
                 }
-            }
-            if ($appliedCoupon) {
-                $appliedCoupon->increment('usage_count');
-            }
 
-            return Order::create([
-                'idempotency_key' => $request->input('idempotency_key'),
-                'customer_name'   => (string) $request->input('billing.first_name', 'عميل'),
-                'customer_phone'  => (string) $request->input('billing.phone', ''),
-                'customer_email'  => $request->input('billing.email'),
-                'address'         => (string) $request->input('billing.address_1', ''),
-                'city'            => (string) $request->input('billing.city', ''),
-                'subtotal'        => $subtotal,
-                'delivery_fee'    => $deliveryFee,
-                'discount'        => $discount,
-                'wallet_amount'   => $walletAmount,
-                'cod_fee'         => $codFee,
-                'woo_customer_id' => $customerId,
-                'total'           => $total,
-                'tax_amount'      => $taxAmount,
-                'status'          => $paymentMethod === 'cod' ? 'cod' : ($total <= 0 ? 'paid' : 'pending'),
-                'delivery_status' => 'pending',
-                'payment_method'  => $paymentMethod,
-                'source'          => 'app',
-                'notes'           => $request->input('customer_note'),
-                'items'           => $items,
-            ]);
-        });
+                $codFee              = ($paymentMethod === 'cod' && $settings->cod_fee_enabled) ? (float) $settings->cod_fee_amount : 0.0;
+                $payableBeforeWallet = max(0.0, round($subtotal + $deliveryFee + $codFee - $discount, 2));
+                $walletAmount        = 0.0;
+
+                if ($customerId && $request->filled('wallet_amount')) {
+                    $lockedCustomer = Customer::where('id', $customerId)->lockForUpdate()->first();
+                    $realBal        = $lockedCustomer ? (float) $lockedCustomer->wallet_balance : 0.0;
+                    $walletAmount   = round(max(0.0, min((float) $request->wallet_amount, $realBal, $payableBeforeWallet)), 2);
+                }
+
+                $total     = max(0.0, round($payableBeforeWallet - $walletAmount, 2));
+                $taxAmount = $pricing->calculateVatAfterDiscount($subtotal, $discount);
+
+                if ($appliedCoupon) {
+                    $appliedCoupon->increment('usage_count');
+                }
+
+                if ($priced['welcome_gift_claimed'] && $normalizedPhone !== '') {
+                    WelcomeOfferClaim::firstOrCreate(
+                        ['phone' => $normalizedPhone],
+                        ['coupon_code' => 'GIFT']
+                    );
+                }
+
+                foreach ($items as $item) {
+                    $qty = (int) $item['quantity'];
+                    if (!empty($item['variation_id'])) {
+                        $v = $lockedVariations->get($item['variation_id']);
+                        if ($v && $v->stock_quantity !== null) {
+                            $newVarQty = max(0, (int) $v->stock_quantity - $qty);
+                            $v->update([
+                                'stock_quantity' => $newVarQty,
+                                'stock_status'   => $newVarQty > 0 ? 'instock' : 'outofstock',
+                            ]);
+                        }
+                    }
+
+                    $p = $lockedProducts->get($item['id']);
+                    if ($p) {
+                        $updates = ['total_sales' => (int) $p->total_sales + $qty];
+                        if (empty($item['variation_id']) && $p->manage_stock && $p->stock_quantity !== null) {
+                            $newQty = max(0, (int) $p->stock_quantity - $qty);
+                            $updates['stock_quantity'] = $newQty;
+                            $updates['stock_status']   = $newQty > 0 ? 'instock' : 'outofstock';
+                        }
+                        $p->update($updates);
+                    }
+                }
+
+                $initialStatus = $paymentMethod === 'cod' ? 'cod' : ($total <= 0 ? 'paid' : 'pending');
+
+                $order = Order::create([
+                    'idempotency_key'    => $idempotencyKey,
+                    'customer_name'      => (string) $request->input('billing.first_name', 'عميل'),
+                    'customer_phone'     => $normalizedPhone ?: $rawPhone,
+                    'customer_email'     => $request->input('billing.email'),
+                    'address'            => (string) $request->input('billing.address_1', ''),
+                    'city'               => $city,
+                    'subtotal'           => $subtotal,
+                    'delivery_fee'       => $deliveryFee,
+                    'discount'           => $discount,
+                    'coupon_code'        => $appliedCoupon?->code,
+                    'wallet_amount'      => $walletAmount,
+                    'cod_fee'            => $codFee,
+                    'woo_customer_id'    => $customerId,
+                    'total'              => $total,
+                    'tax_amount'         => $taxAmount,
+                    'status'             => $initialStatus,
+                    'inventory_deducted' => true,
+                    'delivery_status'    => 'pending',
+                    'payment_method'     => ($paymentMethod === 'card' && $total <= 0) ? 'wallet' : $paymentMethod,
+                    'source'             => 'app',
+                    'notes'              => $request->input('customer_note'),
+                    'items'              => $items,
+                ]);
+
+                if ($walletAmount > 0 && $customerId && ($paymentMethod === 'cod' || $total <= 0)) {
+                    if (!$wallet->debit($customerId, $walletAmount, "خصم لطلب #{$order->id}", $order->id)) {
+                        throw ValidationException::withMessages([
+                            'wallet_amount' => ['تعذر الخصم من المحفظة'],
+                        ]);
+                    }
+                }
+
+                return $order;
+            });
+        } catch (ValidationException $e) {
+            return response()->json([
+                'message' => collect($e->errors())->flatten()->first() ?? 'بيانات الطلب غير صالحة',
+                'errors'  => $e->errors(),
+            ], 422);
+        }
+
+        if (in_array($order->status, ['cod', 'paid'], true)) {
+            app(OrderLifecycleService::class)->sendSnapchatPurchaseOnce($order);
+        }
 
         return response()->json([
             'id'         => $order->id,
             'number'     => (string) $order->id,
-            'status'     => $order->status === 'cod' || $order->status === 'paid' ? 'processing' : 'pending',
+            'access_key' => $order->access_key,
+            'status'     => in_array($order->status, ['cod', 'paid'], true) ? 'processing' : 'pending',
             'total'      => (string) $order->total,
-            'line_items' => $items,
+            'line_items' => $order->items ?? [],
         ], 201);
     }
 
-    // GET /api/orders?customer=xxx
     public function getOrders(Request $request)
     {
-        $customerId = $request->query('customer');
-        if ($customerId) {
-            $this->authorizeCustomerLenient($request, (int) $customerId);
+        $customerId = (int) $request->query('customer', 0);
+        if ($customerId <= 0) {
+            return response()->json(['message' => 'customer required'], 422);
         }
 
-        $query = Order::query()->orderByDesc('id');
-        if ($customerId) {
-            $customer = Customer::find((int) $customerId);
-            $query->where(function ($q) use ($customerId, $customer) {
-                $q->where('woo_customer_id', (int) $customerId);
-                if ($customer && $customer->phone) {
-                    $q->orWhere('customer_phone', $customer->phone);
+        $this->authorizeCustomer($request, $customerId);
+
+        $customer = Customer::find($customerId);
+        $variants = $customer && $customer->phone ? Order::phoneVariants($customer->phone) : [];
+
+        $orders = Order::query()
+            ->where(function ($q) use ($customerId, $variants) {
+                $q->where('woo_customer_id', $customerId);
+                if (!empty($variants)) {
+                    $q->orWhereIn('customer_phone', $variants);
                 }
-            });
-        }
-
-        $orders = $query->limit(50)->get()->map(fn (Order $o) => [
-            'id'              => $o->id,
-            'number'          => (string) $o->id,
-            'order_number'    => $o->id,
-            'status'          => $o->status,
-            'delivery_status' => $o->delivery_status,
-            'total'           => (string) $o->total,
-            'date_created'    => $o->created_at?->toIso8601String(),
-            'created_at'      => $o->created_at?->toIso8601String(),
-            'payment_method'  => $o->payment_method,
-            'items'           => $o->items ?? [],
-            'line_items'      => $o->items ?? [],
-        ])->values();
+            })
+            ->orderByDesc('id')
+            ->limit(50)
+            ->get()
+            ->map(fn (Order $o) => [
+                'id'              => $o->id,
+                'number'          => (string) $o->id,
+                'order_number'    => $o->id,
+                'status'          => $o->status,
+                'delivery_status' => $o->delivery_status,
+                'total'           => (string) $o->total,
+                'date_created'    => $o->created_at?->toIso8601String(),
+                'created_at'      => $o->created_at?->toIso8601String(),
+                'payment_method'  => $o->payment_method,
+                'items'           => $o->items ?? [],
+                'line_items'      => $o->items ?? [],
+            ])
+            ->values();
 
         return response()->json($orders);
     }
 
-    // GET /api/coupons?code=xxx
     public function validateCoupon(Request $request)
     {
         $code = (string) $request->query('code', '');
@@ -367,19 +501,19 @@ class CustomerController extends Controller
         }
 
         $subtotal = (float) $request->query('subtotal', 0);
-        $woo = app(WooCommerceService::class);
-        $coupon = $woo->validateCoupon($code, $subtotal);
+        $woo      = app(WooCommerceService::class);
+        $coupon   = $woo->validateCoupon($code, $subtotal);
 
         return response()->json($coupon ? [$coupon] : [], 200);
     }
 
-    // GET /api/welcome-offer
     public function welcomeOffer()
     {
         $s = AppSetting::current();
         if (!$s->welcome_offer_active) {
             return response()->json(['active' => false]);
         }
+
         return response()->json([
             'active'            => true,
             'type'              => $s->welcome_offer_type,
@@ -393,33 +527,39 @@ class CustomerController extends Controller
         ]);
     }
 
-    // POST /api/welcome-offer/generate-coupon
     public function generateWelcomeCoupon(Request $request)
     {
         $s = AppSetting::current();
         if (!$s->welcome_offer_active || !in_array($s->welcome_offer_type, ['discount', 'fixed_discount'], true)) {
-            return response()->json(['message' => 'offer not active'], 422);
+            return response()->json(['message' => 'العرض الترحيبي غير مفعل حالياً'], 422);
         }
 
         $request->validate(['phone' => 'required|string|max:20']);
         $digits = Customer::normalizePhone($request->phone);
 
-        if ($existing = WelcomeOfferClaim::where('phone', $digits)->first()) {
+        if (!preg_match('/^05\d{8}$/', $digits)) {
+            return response()->json(['message' => 'رقم الجوال غير صحيح'], 422);
+        }
+        $this->authorizeCustomerPhone($request, $digits);
+
+        if (Order::customerHasPreviousOrders($digits)) {
+            return response()->json(['message' => 'عرض الترحيب مخصص للطلب الأول فقط'], 409);
+        }
+
+        if (WelcomeOfferClaim::where('phone', $digits)->exists()) {
             return response()->json([
                 'message' => 'تم استخدام عرض الترحيب مسبقاً لهذا الرقم',
-                'code'    => $existing->coupon_code,
             ], 409);
         }
 
-        $isFixed = $s->welcome_offer_type === 'fixed_discount';
-        $code = 'WELCOME-' . strtoupper(Str::random(8));
+        $isFixed   = $s->welcome_offer_type === 'fixed_discount';
+        $code      = 'WELCOME-' . strtoupper(Str::random(8));
         $expiresAt = now()->addDays((int) ($s->welcome_offer_expiry_days ?: 3));
-        $amount = (float) ($isFixed ? $s->welcome_offer_discount_amount : $s->welcome_offer_discount_percent);
+        $amount    = (float) ($isFixed ? $s->welcome_offer_discount_amount : $s->welcome_offer_discount_percent);
 
         try {
             DB::transaction(function () use ($digits, $code, $isFixed, $amount, $s, $expiresAt) {
                 WelcomeOfferClaim::create(['phone' => $digits, 'coupon_code' => $code]);
-
                 Coupon::create([
                     'code'           => $code,
                     'description'    => 'كوبون عرض الترحيب لرقم ' . $digits,
@@ -432,10 +572,8 @@ class CustomerController extends Controller
                 ]);
             });
         } catch (\Illuminate\Database\QueryException $e) {
-            $existing = WelcomeOfferClaim::where('phone', $digits)->first();
             return response()->json([
                 'message' => 'تم استخدام عرض الترحيب مسبقاً لهذا الرقم',
-                'code'    => $existing->coupon_code ?? null,
             ], 409);
         }
 
